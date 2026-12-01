@@ -118,13 +118,20 @@ class ConfigFlowHandler(config_entries.ConfigFlow, domain=const.DOMAIN):
             try:
                 self._password = user_input[_PASSWORD]
                 if self.api.can_reauth(self._auth):
-                    auth = await self.api.async_relogin(
-                        username=self.context[_USERNAME],
-                        password=user_input[_PASSWORD],
-                        auth=self._auth,
-                        login_type=self.context[_LOGIN_TYPE],
-                    )
-                    return await self._reauth_finish(auth)
+                    try:
+                        auth = await self.api.async_relogin(
+                            username=self.context[_USERNAME],
+                            password=user_input[_PASSWORD],
+                            auth=self._auth,
+                            login_type=self.context[_LOGIN_TYPE],
+                        )
+                    except pesc_client.ClientTwoFactorRequired:
+                        raise
+                    except pesc_client.ClientAuthError:
+                        # verified-токен протух, входим заново вторым фактором
+                        pass
+                    else:
+                        return await self._reauth_finish(auth)
 
                 auth_transaction = await self.api.async_login(
                     username=self.context[_USERNAME],
@@ -183,11 +190,15 @@ class ConfigFlowHandler(config_entries.ConfigFlow, domain=const.DOMAIN):
                         transaction_id=self._auth_transaction["transactionId"],
                         code=code,
                     )
-                    return await self._finish_auth(auth)
                 except pesc_client.ClientError as err:
                     if str(err.code) in {"400", "1024"}:
                         errors[_TOTP_CODE] = _FLOW_ERROR_INVALID_TOTP
                     else:
+                        errors["base"] = str(err)
+                else:
+                    try:
+                        return await self._finish_auth(auth)
+                    except pesc_client.ClientError as err:
                         errors["base"] = str(err)
 
             user_input[_TOTP_CODE] = code
@@ -255,25 +266,21 @@ class ConfigFlowHandler(config_entries.ConfigFlow, domain=const.DOMAIN):
 
         if user_input is not None:
             password: str = user_input.get(_PASSWORD, "")
-            username: str = user_input.get(login_type, "")
-            username = username.replace(" ", "")
-            if login_type == _LOGIN_TYPE_PHONE:
-                if username[0] == "8":
-                    username = f"+7{username[1:]}"
-                username = username.replace("-", "")
-                username = username.replace("(", "")
-                username = username.replace(")", "")
+            username: str = str(user_input.get(login_type, ""))
+            username = re.sub(r"[\s()-]", "", username)
+            if login_type == _LOGIN_TYPE_PHONE and username.startswith("8"):
+                username = f"+7{username[1:]}"
 
             try:
                 if login_type == _LOGIN_TYPE_PHONE and (
-                    username[0] != "+" or len(username) != len("+71234567890")
+                    not username.startswith("+") or len(username) != len("+71234567890")
                 ):
-                    raise ConfigFlowError(_FLOW_ERROR_INVALID_USERNAME, _USERNAME)
+                    raise ConfigFlowError(_FLOW_ERROR_INVALID_USERNAME, login_type)
 
                 if login_type == _LOGIN_TYPE_EMAIL and (
-                    username.find("@") == -1 or len(username) < len("a@b.cd")
+                    "@" not in username or len(username) < len("a@b.cd")
                 ):
-                    raise ConfigFlowError(_FLOW_ERROR_INVALID_USERNAME, _USERNAME)
+                    raise ConfigFlowError(_FLOW_ERROR_INVALID_USERNAME, login_type)
 
                 self._async_abort_entries_match({_USERNAME: username})
 
@@ -388,17 +395,21 @@ class ConfigFlowHandler(config_entries.ConfigFlow, domain=const.DOMAIN):
     async def async_step_verify_code(self, user_input: Optional[Dict[str, Any]] = None):
         errors: Dict[str, str] = {}
         if user_input is not None:
+            code = re.sub(r"[\s-]", "", str(user_input.get(_VERIFY_CODE, "")))
             try:
                 auth = await self.api.async_login_confirmation_verify(
                     auth_transaction=self._auth_transaction,
-                    code=user_input[_VERIFY_CODE],
+                    code=code,
                 )
-
-                return await self._finish_auth(auth)
             except ConfigFlowError as err:
                 errors[err.error_field] = err.error_code
             except pesc_client.ClientError as err:
                 errors["base"] = str(err)
+            else:
+                try:
+                    return await self._finish_auth(auth)
+                except pesc_client.ClientError as err:
+                    errors["base"] = str(err)
 
         schema = {vol.Required(_VERIFY_CODE): str}
         return self.async_show_form(

@@ -70,7 +70,6 @@ class ConfigFlowHandler(config_entries.ConfigFlow, domain=const.DOMAIN):
     """Handle a config flow for integration."""
 
     VERSION = const.CONFIG_VERSION
-    CONNECTION_CLASS = config_entries.CONN_CLASS_CLOUD_POLL
 
     _api: Optional[pesc_api.PescApi] = None
     # секреты держим вне self.context: его видит фронтенд
